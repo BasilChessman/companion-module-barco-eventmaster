@@ -201,7 +201,11 @@ function extractFullReply(text) {
 }
 
 /** Reads the frame's armed destinations with a full-system query on a connection of its own */
-function readArmed(host, port, timeoutMs = 2000) {
+/**
+ * Read the whole system state (the full query, ~570 KB) on a short-lived connection; resolves with the reply text.
+ * @param {string} what - names the read in error messages
+ */
+function readFullSystem(host, port, timeoutMs = 2000, what = 'full-system') {
 	return new Promise((resolve, reject) => {
 		const chunks = []
 		let tail = ''
@@ -214,9 +218,9 @@ function readArmed(host, port, timeoutMs = 2000) {
 			clearTimeout(timer)
 			sock.destroy()
 			if (err) reject(err)
-			else resolve(parseArmed(reply))
+			else resolve(reply)
 		}
-		const timer = setTimeout(() => finish(new Error('no reply to the armed-destination query')), timeoutMs)
+		const timer = setTimeout(() => finish(new Error(`no reply to the ${what} query`)), timeoutMs)
 		sock.setEncoding('utf8')
 		sock.on('connect', () => sock.write(FULL_QUERY))
 		sock.on('data', (d) => {
@@ -229,8 +233,12 @@ function readArmed(host, port, timeoutMs = 2000) {
 			if (reply) finish()
 		})
 		sock.on('error', (err) => finish(err))
-		sock.on('close', () => finish(new Error('connection closed during the armed-destination query')))
+		sock.on('close', () => finish(new Error(`connection closed during the ${what} query`)))
 	})
+}
+
+function readArmed(host, port, timeoutMs = 2000) {
+	return readFullSystem(host, port, timeoutMs, 'armed-destination').then(parseArmed)
 }
 
 /**
@@ -415,6 +423,7 @@ class TbarDriver {
 }
 
 module.exports = {
+	readFullSystem,
 	TBAR_FULL,
 	DEFAULT_TBAR_INTERVAL_MS,
 	DEFAULT_XML_PORT,

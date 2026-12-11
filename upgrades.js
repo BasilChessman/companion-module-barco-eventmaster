@@ -12,4 +12,17 @@ module.exports = [
 		}
 		return { updatedConfig: null, updatedActions, updatedFeedbacks: [] }
 	},
+	// Number settings added in later versions have no value on older connections (5.0.1 added the XML port).
+	// An empty number field fails Companion's validation, which keeps the connection's Save button disabled.
+	function fillMissingNumberSettings(_context, props) {
+		const config = props.config
+		const defaults = { xml_port: 9876, notification_port: 3000, pollingInterval: 15 }
+		const missing = Object.keys(defaults).filter(
+			(k) => config && (config[k] === undefined || config[k] === null || config[k] === ''),
+		)
+		if (!missing.length) return { updatedConfig: null, updatedActions: [], updatedFeedbacks: [] }
+		const updatedConfig = { ...config }
+		for (const k of missing) updatedConfig[k] = defaults[k]
+		return { updatedConfig, updatedActions: [], updatedFeedbacks: [] }
+	},
 ]

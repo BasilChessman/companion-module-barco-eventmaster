@@ -128,7 +128,7 @@ The JSON API has no T-bar, so these actions use the frame's XML protocol (TCP 98
 - **Set testpattern for screen destinations**: Apply test patterns to screen outputs (legacy)
 - **Change Screen Content**: Comprehensive screen destination control:
   - **Test Patterns**: Apply various test patterns
-  - **Background Control**: Set program/preview background sources with matte options
+  - **Background Control**: Set the program/preview background (from the E2's background list) with matte options
   - **Layer Management**: Configure individual layers with source, mode, and positioning
   - **Window Control**: Position and resize layer windows with pixel precision
   - All parameters optional for selective updates
@@ -146,6 +146,10 @@ The JSON API has no T-bar, so these actions use the frame's XML protocol (TCP 98
 
 - **Activate Destination Group**: Enable destination groups by ID or name
 
+#### **Errors**
+
+- If the E2 refuses a command (for example a preset or source that doesn't exist), the reason is logged as an error in the connection's log.
+
 #### **Source Backup System**
 
 - **Switch Input to Backup**: Put an input on its primary or on backup 1, 2 or 3, using the backups already set on the E2.
@@ -154,7 +158,6 @@ The JSON API has no T-bar, so these actions use the frame's XML protocol (TCP 98
   - It replaces the input's whole backup list each time; an empty backup field clears that slot.
   - **Backup State** picks what goes on air: "Primary" puts the main input back, "Backup 1" takes backup 1, and so on.
 - **Reset Source Main Backup**: Put an input back on its primary source.
-- If the E2 refuses one of these, the reason is logged as an error in the connection's log.
 
 #### **MVR (Multi-Viewer)**
 

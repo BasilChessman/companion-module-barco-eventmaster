@@ -1,6 +1,7 @@
 const EventMaster = require('barco-eventmaster')
 const NotificationListener = require('./tools/notification-listener')
-const { TbarDriver, DEFAULT_TBAR_INTERVAL_MS, DEFAULT_XML_PORT } = require('./tools/xml-tbar')
+const { TbarDriver, DEFAULT_TBAR_INTERVAL_MS, DEFAULT_XML_PORT, readFullSystem } = require('./tools/xml-tbar')
+const { parseBackupStates, onAirSourceId, backgroundSourceId, BackupWatcher } = require('./tools/backup-state')
 const { EMPTY_BACKUP, buildSwitchParams } = require('./tools/source-backup')
 const os = require('os')
 const { InstanceBase, InstanceStatus, Regex, runEntrypoint } = require('@companion-module/base')
@@ -55,6 +56,13 @@ class BarcoInstance extends InstanceBase {
 		// T-bar over the XML protocol (the JSON API has no T-bar)
 		this.tbar = new TbarDriver((level, msg) => this.log(level, msg))
 		this.tbar.configure(this.config?.host, this.config?.xml_port)
+		// Source backups: the JSON API doesn't say which backup is on air, the XML protocol does (and pushes changes)
+		this.backupStates = new Map()
+		this.backupWatcher = new BackupWatcher(
+			(level, msg) => this.log(level, msg),
+			() => this.onBackupChange(),
+		)
+		this.backupWatcher.configure(this.config?.host, this.config?.xml_port || DEFAULT_XML_PORT)
 		this.eventmasterData = {
 			presets: { 0: { id: 0, Name: 'no presets loaded yet' } },
 			sources: { 0: { id: 0, Name: 'no sources loaded yet', SrcType: 0 } },
@@ -149,6 +157,7 @@ class BarcoInstance extends InstanceBase {
 		}
 		this.config = config
 		this.tbar?.configure(this.config?.host, this.config?.xml_port)
+		this.backupWatcher?.configure(this.config?.host, this.config?.xml_port || DEFAULT_XML_PORT)
 		// Refresh cached notification settings from the new config.
 		this.notificationPort = this.config?.notification_port || 3000
 		this.notificationHost = this.config?.notification_host || undefined
@@ -230,6 +239,7 @@ class BarcoInstance extends InstanceBase {
 		this.log('info', `Connecting to EventMaster at ${this.config.host}`)
 		try {
 			this.eventmaster = new EventMaster(this.config.host)
+			this.reportRefusals(this.eventmaster)
 		} catch (err) {
 			this.log('error', `Failed to create EventMaster client: ${err?.message || err}`)
 			this.updateStatus(InstanceStatus.ConnectionFailure, 'Failed to create client')
@@ -950,6 +960,7 @@ class BarcoInstance extends InstanceBase {
 			// ignore
 		}
 		this.tbar?.close()
+		this.backupWatcher?.close()
 		delete this.eventmaster
 		this.log(`debug`, 'destroy')
 	}
@@ -1019,6 +1030,41 @@ class BarcoInstance extends InstanceBase {
 		return 0 // Default to Input if not found
 	}
 
+	/**
+	 * The library hands every HTTP reply to the callback as a result, including the frame's refusals
+	 * (success != 0, e.g. "backup2 input source doesnt exist."), so actions logged them as success at debug
+	 * level. Turn refusals of commands into errors, which every action already logs. Reads (list*, get*,
+	 * powerStatus) are left as they were: their callers check the reply themselves.
+	 */
+	reportRefusals(client) {
+		const post = client.postJsonRpc.bind(client)
+		client.postJsonRpc = (method, params, callback) =>
+			post(method, params, (err, res) => {
+				if (typeof callback !== 'function') return
+				const isRead = /^(list|get)/.test(method) || method === 'powerStatus'
+				if (!err && !isRead && res && res.success !== undefined && res.success !== 0) {
+					callback(new Error(`the frame refused ${method}: ${JSON.stringify(res.response)}`))
+					return
+				}
+				callback(err, res)
+			})
+	}
+
+	// A number option's value, or undefined when blank ('' / undefined / null / NaN)
+	optNumber(value) {
+		if (value === undefined || value === null || value === '') return undefined
+		const n = Number(value)
+		return isNaN(n) ? undefined : n
+	}
+
+	// "1, 2,3" -> [1, 2, 3]; blanks and non-numbers are dropped (they used to go out as null)
+	parseIdList(text) {
+		return String(text ?? '')
+			.split(',')
+			.map((id) => parseInt(id.trim()))
+			.filter((id) => !isNaN(id))
+	}
+
 	// Callback for JSON-RPC calls that logs the frame's refusals (success != 0), which the library passes on as results.
 	rpcLogger = (method) => (err, res) => {
 		if (err) this.log('error', `EventMaster Error (${method}): ${err}`)
@@ -1059,6 +1105,15 @@ class BarcoInstance extends InstanceBase {
 					})
 				})
 				this.eventmasterData.sources = this.convertArrayToObject(res?.response, 'Name')
+
+				// Backgrounds have their own list and numbering (screens report BGLyr by background index)
+				const bgRes = await new Promise((resolve, reject) => {
+					this.eventmaster.postJsonRpc('listSources', { type: 1 }, (err, result) =>
+						err ? reject(err) : resolve(result),
+					)
+				})
+				if (bgRes?.success === 0 && Array.isArray(bgRes.response)) this.eventmasterData.backgrounds = bgRes.response
+				else this.log('warn', `Background list read failed: ${JSON.stringify(bgRes?.response)}`)
 
 				// // Debug: Show all sources for indexing troubleshooting
 				// this.log('info', '=== ALL SOURCES DEBUG ===')
@@ -1749,6 +1804,33 @@ class BarcoInstance extends InstanceBase {
 	/**
 	 * @param {{screens?: number[], auxes?: number[]}} [only] destinations to re-read; omit to re-read all
 	 */
+	/**
+	 * Read which inputs are on a backup (XML full query). Keeps the last known states if the read fails.
+	 */
+	async refreshBackupStates() {
+		if (!this.config?.host) return
+		try {
+			const xml = await readFullSystem(this.config.host, this.config.xml_port || DEFAULT_XML_PORT, 3000, 'backup-state')
+			this.backupStates = parseBackupStates(xml)
+			this._backupReadFailed = false
+		} catch (err) {
+			if (!this._backupReadFailed)
+				this.log('warn', `Backup state read failed (${err?.message || err}); tally keeps the last known backups`)
+			this._backupReadFailed = true
+		}
+	}
+
+	// The frame pushed a backup change: re-read the backup states, then redo tally from the cached content
+	async onBackupChange() {
+		await this.refreshBackupStates()
+		this.refreshDestinationContent([], [])
+	}
+
+	// Source ID on air for a source a destination lists (its backup's, when the input is switched to a backup)
+	onAirSource(sourceId) {
+		return onAirSourceId(sourceId, Object.values(this.eventmasterData?.sources || {}), this.backupStates)
+	}
+
 	async autoPopulateSourceMonitoring(only) {
 		// Check if EventMaster is connected
 		if (!this.eventmaster) {
@@ -1775,9 +1857,16 @@ class BarcoInstance extends InstanceBase {
 			return
 		}
 
+		// The same tally by destination ID ('screen_0', 'aux_1') for the feedbacks, which used to match
+		// destination names in the variable text (a screen "Center" also matched "Center Left")
+		const tallyKeys = { pgm: {}, pvw: {} }
+		const mark = (bus, sourceId, key) => (tallyKeys[bus][sourceId] ??= new Set()).add(key)
+
 		// Read content for the requested destinations (all by default) into the cache, then work out
 		// tally from the cache for every destination, so a targeted read keeps the others' tally
 		await this.fetchDestinationContent(only)
+		// A full update also re-reads the backup states (a targeted one uses the cached states)
+		if (!only) await this.refreshBackupStates()
 
 		for (const dest of Object.values(this.eventmasterData.ScreenDestinations || {})) {
 			const content = this._screenContent?.[dest.id]
@@ -1787,18 +1876,33 @@ class BarcoInstance extends InstanceBase {
 			for (const bg of content.BGLyr || []) {
 				if (bg.LastBGSourceIndex === undefined || bg.LastBGSourceIndex === -1) continue
 				const target = bg.id === 0 ? sourcePgmDestinations : bg.id === 1 ? sourcePvwDestinations : null
-				if (target?.[bg.LastBGSourceIndex]) target[bg.LastBGSourceIndex].push(`Screen ${dest.Name}`)
+				// Background index -> main-list source, then to its backup if the input is switched to one
+				const mainId = backgroundSourceId(
+					bg.LastBGSourceIndex,
+					this.eventmasterData.backgrounds || [],
+					Object.values(this.eventmasterData.sources || {}),
+				)
+				const sourceId = mainId === null ? null : this.onAirSource(mainId)
+				if (sourceId !== null && target?.[sourceId]) {
+					target[sourceId].push(`Screen ${dest.Name}`)
+					mark(bg.id === 0 ? 'pgm' : 'pvw', sourceId, `screen_${dest.id}`)
+				}
 			}
 
 			// Layers on PGM / PVW (frozen layers excluded)
 			for (const layer of content.Layers || []) {
 				if (layer.LastSrcIdx === undefined || layer.LastSrcIdx === -1) continue
 				if (layer.Freeze === undefined || layer.Freeze !== 0) continue
-				const sourceId = layer.LastSrcIdx
-				if (layer.PgmMode > 0 && sourcePgmDestinations[sourceId])
+				const sourceId = this.onAirSource(layer.LastSrcIdx)
+				if (sourceId === null) continue
+				if (layer.PgmMode > 0 && sourcePgmDestinations[sourceId]) {
 					sourcePgmDestinations[sourceId].push(`Screen ${dest.Name} L${layer.id}`)
-				if (layer.PvwMode > 0 && sourcePvwDestinations[sourceId])
+					mark('pgm', sourceId, `screen_${dest.id}`)
+				}
+				if (layer.PvwMode > 0 && sourcePvwDestinations[sourceId]) {
 					sourcePvwDestinations[sourceId].push(`Screen ${dest.Name} L${layer.id}`)
+					mark('pvw', sourceId, `screen_${dest.id}`)
+				}
 			}
 		}
 
@@ -1814,11 +1918,18 @@ class BarcoInstance extends InstanceBase {
 		for (const dest of Object.values(this.eventmasterData.AuxDestinations || {})) {
 			const auxContent = this._auxContent?.[dest.id]
 			if (!auxContent) continue
-			if (auxContent.PgmLastSrcIndex !== undefined && sourcePgmDestinations[auxContent.PgmLastSrcIndex])
-				sourcePgmDestinations[auxContent.PgmLastSrcIndex].push(`AUX ${dest.Name}`)
-			if (auxContent.PvwLastSrcIndex !== undefined && sourcePvwDestinations[auxContent.PvwLastSrcIndex])
-				sourcePvwDestinations[auxContent.PvwLastSrcIndex].push(`AUX ${dest.Name}`)
+			const pgm = auxContent.PgmLastSrcIndex !== undefined ? this.onAirSource(auxContent.PgmLastSrcIndex) : null
+			const pvw = auxContent.PvwLastSrcIndex !== undefined ? this.onAirSource(auxContent.PvwLastSrcIndex) : null
+			if (pgm !== null && sourcePgmDestinations[pgm]) {
+				sourcePgmDestinations[pgm].push(`AUX ${dest.Name}`)
+				mark('pgm', pgm, `aux_${dest.id}`)
+			}
+			if (pvw !== null && sourcePvwDestinations[pvw]) {
+				sourcePvwDestinations[pvw].push(`AUX ${dest.Name}`)
+				mark('pvw', pvw, `aux_${dest.id}`)
+			}
 		}
+		this._tallyKeys = tallyKeys
 
 		// Set variable values for all sources
 		const changedVariables = {}
@@ -1960,6 +2071,11 @@ class BarcoInstance extends InstanceBase {
 				id: source.id, // Use the actual EventMaster source ID directly
 			}
 		})
+		// Backgrounds: their own list and numbering (listSources type 1); screens take the background index as-is
+		const CHOICES_BACKGROUNDS = (this.eventmasterData.backgrounds || []).map((bg) => ({
+			label: `${bg.Name} (${bg.InputCfgIndex >= 0 ? 'Input' : 'Still'})`,
+			id: bg.id,
+		}))
 		// Inputs only (backups are set on inputs/backgrounds, which share the InputCfg index)
 		const CHOICES_BACKUP_INPUTS = Object.values(this.eventmasterData.sources)
 			.filter((source) => source.InputCfgIndex !== undefined && source.InputCfgIndex >= 0)
@@ -2016,7 +2132,10 @@ class BarcoInstance extends InstanceBase {
 			callback: (action) => {
 				const params = {
 					id: action.options.id,
-					type: action.options.mode,
+					// The API wants a number; left out when unset (the frame then recalls to preview)
+					...(action.options.mode !== undefined && action.options.mode !== ''
+						? { type: parseInt(action.options.mode) }
+						: {}),
 					...(this.getAuthType() === 'operator' ? { operatorId: this.getAuthValue() } : {}),
 					...(this.getAuthType() === 'super_user' ? { password: this.getAuthValue() } : {}),
 				}
@@ -2418,16 +2537,16 @@ class BarcoInstance extends InstanceBase {
 				},
 				{
 					type: 'dropdown',
-					label: 'Program Background Source',
-					id: 'pgmBgSource',
-					choices: [{ id: '', label: 'No Change' }, ...CHOICES_SOURCES],
+					label: 'Program Background',
+					id: 'pgmBackground',
+					choices: [{ id: '', label: 'No Change' }, ...CHOICES_BACKGROUNDS],
 					default: '',
 				},
 				{
 					type: 'dropdown',
-					label: 'Preview Background Source',
-					id: 'pvwBgSource',
-					choices: [{ id: '', label: 'No Change' }, ...CHOICES_SOURCES],
+					label: 'Preview Background',
+					id: 'pvwBackground',
+					choices: [{ id: '', label: 'No Change' }, ...CHOICES_BACKGROUNDS],
 					default: '',
 				},
 				{
@@ -2512,8 +2631,10 @@ class BarcoInstance extends InstanceBase {
 				let hasBgChanges = false
 
 				// Program background (id: 0)
-				if (action.options.pgmBgSource !== undefined && action.options.pgmBgSource !== '') {
-					const pgmBgSourceId = this.getActualSourceId(parseInt(action.options.pgmBgSource))
+				// Background options hold the background index (listSources type 1), sent as-is. They replace
+				// pgmBgSource / pvwBgSource, which offered the main source list and sent its input number.
+				if (action.options.pgmBackground !== undefined && action.options.pgmBackground !== '') {
+					const pgmBgSourceId = parseInt(action.options.pgmBackground)
 
 					bgLayers.push({
 						id: 0,
@@ -2525,8 +2646,8 @@ class BarcoInstance extends InstanceBase {
 				}
 
 				// Preview background (id: 1)
-				if (action.options.pvwBgSource !== undefined && action.options.pvwBgSource !== '') {
-					const pvwBgSourceId = this.getActualSourceId(parseInt(action.options.pvwBgSource))
+				if (action.options.pvwBackground !== undefined && action.options.pvwBackground !== '') {
+					const pvwBgSourceId = parseInt(action.options.pvwBackground)
 
 					bgLayers.push({
 						id: 1,
@@ -2541,70 +2662,45 @@ class BarcoInstance extends InstanceBase {
 					params.BGLyr = bgLayers
 				}
 
-				// Build layer configuration if layer settings are specified
-				if (
-					action.options.layerId !== '' &&
-					(action.options.layerSource !== '' ||
-						action.options.layerMode !== '' ||
-						action.options.winHPos !== '' ||
-						action.options.winVPos !== '' ||
-						action.options.winHSize !== '' ||
-						action.options.winVSize !== '')
-				) {
+				// Build layer configuration if layer settings are specified. Blank number fields can come as '',
+				// undefined or NaN, so check them through optNumber.
+				const num = (key) => this.optNumber(action.options[key])
+				const blank = (key) => action.options[key] === undefined || action.options[key] === ''
+				const windowKeys = { HPos: 'winHPos', VPos: 'winVPos', HSize: 'winHSize', VSize: 'winVSize' }
+				const hasWindow = Object.values(windowKeys).some((key) => num(key) !== undefined)
+				if (num('layerId') !== undefined && (!blank('layerSource') || !blank('layerMode') || hasWindow)) {
 					const layer = {
-						id: parseInt(action.options.layerId) || 0,
+						id: num('layerId'),
 					}
 
 					// Set layer source
-					if (action.options.layerSource !== undefined && action.options.layerSource !== '') {
-						const layerSourceId = this.getActualSourceId(parseInt(action.options.layerSource))
-						layer.LastSrcIdx = layerSourceId
+					if (!blank('layerSource')) {
+						// The frame takes the source ID (listSources id) here, not the input/still number
+						layer.LastSrcIdx = parseInt(action.options.layerSource)
 					}
 
 					// Set layer mode
-					if (action.options.layerMode && action.options.layerMode !== '') {
-						switch (action.options.layerMode) {
-							case 'preview':
-								layer.PvwMode = 1
-								layer.PgmMode = 0
-								break
-							case 'program':
-								layer.PvwMode = 0
-								layer.PgmMode = 1
-								break
-							case 'both':
-								layer.PvwMode = 1
-								layer.PgmMode = 1
-								break
-						}
+					switch (action.options.layerMode) {
+						case 'preview':
+							layer.PvwMode = 1
+							layer.PgmMode = 0
+							break
+						case 'program':
+							layer.PvwMode = 0
+							layer.PgmMode = 1
+							break
+						case 'both':
+							layer.PvwMode = 1
+							layer.PgmMode = 1
+							break
 					}
 
-					// Set window properties if any are specified
-					if (
-						action.options.winHPos !== '' ||
-						action.options.winVPos !== '' ||
-						action.options.winHSize !== '' ||
-						action.options.winVSize !== ''
-					) {
-						layer.Window = {
-							HPos: action.options.winHPos !== '' ? parseInt(action.options.winHPos) : 0,
-							VPos: action.options.winVPos !== '' ? parseInt(action.options.winVPos) : 0,
-							HSize: action.options.winHSize !== '' ? parseInt(action.options.winHSize) : 1920,
-							VSize: action.options.winVSize !== '' ? parseInt(action.options.winVSize) : 1080,
-						}
-						// Default source size
-						layer.Source = {
-							HPos: 0,
-							VPos: 0,
-							HSize: 1920,
-							VSize: 1080,
-						}
-						// Default mask (no cropping)
-						layer.Mask = {
-							Left: 0,
-							Right: 0,
-							Top: 0,
-							Bottom: 0,
+					// Window: send only the values given. Source and Mask are left alone (this used to reset
+					// them to 1920x1080 with no crop, which broke sources of other sizes and any cropping).
+					if (hasWindow) {
+						layer.Window = {}
+						for (const [field, key] of Object.entries(windowKeys)) {
+							if (num(key) !== undefined) layer.Window[field] = num(key)
 						}
 					}
 
@@ -2638,7 +2734,8 @@ class BarcoInstance extends InstanceBase {
 				},
 			],
 			callback: (action) => {
-				this.eventmaster.resetFrameSettings(parseInt(action.options.resetType), (err, res) => {
+				// The library's second argument is saveOptions; the callback is the third
+				this.eventmaster.resetFrameSettings(parseInt(action.options.resetType), undefined, (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'resetFrameSettings response: ' + JSON.stringify(res))
 				})
@@ -2678,8 +2775,6 @@ class BarcoInstance extends InstanceBase {
 			callback: (action) => {
 				const params = {
 					presetName: action.options.presetName,
-					ScreenDestinations: [],
-					AuxDestinations: [],
 					...(this.getAuthType() === 'operator' ? { operatorId: this.getAuthValue() } : {}),
 					...(this.getAuthType() === 'super_user' ? { password: this.getAuthValue() } : {}),
 				}
@@ -2763,7 +2858,7 @@ class BarcoInstance extends InstanceBase {
 				},
 			],
 			callback: (action) => {
-				const layers = action.options.layerIds.split(',').map((id) => ({ id: parseInt(id.trim()) }))
+				const layers = this.parseIdList(action.options.layerIds).map((id) => ({ id }))
 				this.eventmaster.fillHV(parseInt(action.options.screenDest), layers, (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'fillHV response: ' + JSON.stringify(res))
@@ -2789,7 +2884,7 @@ class BarcoInstance extends InstanceBase {
 				},
 			],
 			callback: (action) => {
-				const layers = action.options.layerIds.split(',').map((id) => ({ id: parseInt(id.trim()) }))
+				const layers = this.parseIdList(action.options.layerIds).map((id) => ({ id }))
 				this.eventmaster.clearLayers(parseInt(action.options.screenDest), layers, (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'clearLayers response: ' + JSON.stringify(res))
@@ -2823,8 +2918,11 @@ class BarcoInstance extends InstanceBase {
 			callback: (action) => {
 				const params = {
 					id: parseInt(action.options.userKeyId),
-					ScreenDestination: [parseInt(action.options.screenDest)],
-					Layer: action.options.layerIds.split(',').map((id) => parseInt(id.trim())),
+					ScreenDestination: []
+						.concat(action.options.screenDest ?? [])
+						.map((id) => parseInt(id))
+						.filter((id) => !isNaN(id)),
+					Layer: this.parseIdList(action.options.layerIds),
 					...(this.getAuthType() === 'operator' ? { operatorId: this.getAuthValue() } : {}),
 					...(this.getAuthType() === 'super_user' ? { password: this.getAuthValue() } : {}),
 				}
@@ -3013,10 +3111,8 @@ class BarcoInstance extends InstanceBase {
 				},
 			],
 			callback: (action) => {
-				const params = {
-					id: parseInt(action.options.mvrPresetId),
-				}
-				this.eventmaster.activateMvrPreset(params, (err, res) => {
+				// The library wraps this as { id }, so pass the number itself
+				this.eventmaster.activateMvrPreset(parseInt(action.options.mvrPresetId), (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'activateMvrPreset response: ' + JSON.stringify(res))
 				})
@@ -3803,51 +3899,11 @@ class BarcoInstance extends InstanceBase {
 					} else if (dest === 'anywhere_pvw') {
 						if (tallyState === 'pvw' && pvwDestinations.length > 0 && pvwDestinations[0] !== 'Not active on PVW')
 							return true
-					} else if (dest.startsWith('screen_')) {
-						const parts = dest.split('_')
-						const screenId = parts[1]
-						const mode = parts[2] // 'pgm', 'pvw', or undefined for both
-						const screenName = this.eventmasterData?.ScreenDestinations?.[screenId]?.Name || `${screenId}`
-
-						if (mode === 'pgm' && tallyState === 'pgm') {
-							// Check for exact screen name match and also check for layer matches (e.g., "Screen LED MAIN L1")
-							const hasScreenMatch = pgmDestinations.some(
-								(pgmDest) => pgmDest === `Screen ${screenName}` || pgmDest.startsWith(`Screen ${screenName} L`),
-							)
-							if (hasScreenMatch) return true
-						} else if (mode === 'pvw' && tallyState === 'pvw') {
-							const hasScreenMatch = pvwDestinations.some(
-								(pvwDest) => pvwDest === `Screen ${screenName}` || pvwDest.startsWith(`Screen ${screenName} L`),
-							)
-							if (hasScreenMatch) return true
-						} else if (!mode) {
-							// No specific mode - check both PGM and PVW
-							const hasScreenMatch =
-								(tallyState === 'pgm' &&
-									pgmDestinations.some(
-										(pgmDest) => pgmDest === `Screen ${screenName}` || pgmDest.startsWith(`Screen ${screenName} L`),
-									)) ||
-								(tallyState === 'pvw' &&
-									pvwDestinations.some(
-										(pvwDest) => pvwDest === `Screen ${screenName}` || pvwDest.startsWith(`Screen ${screenName} L`),
-									))
-							if (hasScreenMatch) return true
-						}
-					} else if (dest.startsWith('aux_')) {
-						const parts = dest.split('_')
-						const auxId = parts[1]
-						const mode = parts[2] // 'pgm', 'pvw', or undefined for both
-						const auxName = this.eventmasterData?.AuxDestinations?.[auxId]?.Name || `${auxId}`
-
-						if (mode === 'pgm' && tallyState === 'pgm') {
-							if (pgmDestinations.includes(`AUX ${auxName}`)) return true
-						} else if (mode === 'pvw' && tallyState === 'pvw') {
-							if (pvwDestinations.includes(`AUX ${auxName}`)) return true
-						} else if (!mode) {
-							// No specific mode - check both PGM and PVW based on current tally state
-							if (tallyState === 'pgm' && pgmDestinations.includes(`AUX ${auxName}`)) return true
-							if (tallyState === 'pvw' && pvwDestinations.includes(`AUX ${auxName}`)) return true
-						}
+					} else if (dest.startsWith('screen_') || dest.startsWith('aux_')) {
+						// 'screen_0_pgm' / 'aux_1_pvw' / 'screen_0' (either bus): match by destination ID
+						const [kind, id, mode] = dest.split('_')
+						if (mode && mode !== tallyState) continue
+						if (this._tallyKeys?.[tallyState]?.[sourceNumber - 1]?.has(`${kind}_${id}`)) return true
 					}
 				}
 				return false

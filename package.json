@@ -3,10 +3,10 @@
 	"legacy": [
 		"eventmaster"
 	],
-	"version": "5.0.5",
+	"version": "5.0.10",
 	"main": "eventmaster.js",
 	"scripts": {
-		"test": "node --test test/tbar.offline.js test/backup.offline.js",
+		"test": "node --test test/tbar.offline.js test/backup.offline.js test/backup-state.offline.js test/actions.offline.js",
 		"format": "prettier --write .",
 		"package": "companion-module-build",
 		"lint": "eslint ."
