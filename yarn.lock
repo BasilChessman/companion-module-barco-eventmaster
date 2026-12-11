@@ -5,20 +5,20 @@ __metadata:
   version: 10
   cacheKey: 10
 
-"@companion-module/base@npm:~1.15.0":
-  version: 1.15.1
-  resolution: "@companion-module/base@npm:1.15.1"
+"@companion-module/base@npm:~1.14.1":
+  version: 1.14.1
+  resolution: "@companion-module/base@npm:1.14.1"
   dependencies:
-    ajv: "npm:^8.20.0"
-    colord: "npm:^2.10.0"
+    ajv: "npm:^8.17.1"
+    colord: "npm:^2.9.3"
     ejson: "npm:^2.2.3"
     eventemitter3: "npm:^5.0.1"
     mimic-fn: "npm:^3.1.0"
-    nanoid: "npm:^3.3.20"
+    nanoid: "npm:^3.3.11"
     p-queue: "npm:^6.6.2"
     p-timeout: "npm:^4.1.0"
     tslib: "npm:^2.8.1"
-  checksum: 10/4b83d6a4b124ebf31a5685d2b6a41c5e914b568c8331a83d9a689d897ef55f7b99745c57c62be5169079f19ee0f8cf0a4029a57ffa3f134375e42b7355367427
+  checksum: 10/ae08536c31ccada5ee1c738763d8c1aba91637a150a8f28efdea64051cac8ffb1f36aa1663ce3878f7d11857a27f9a792982f28da1169329f5a7490f15e89c0b
   languageName: node
   linkType: hard
 
@@ -570,7 +570,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"ajv@npm:^8.0.0, ajv@npm:^8.20.0, ajv@npm:^8.9.0":
+"ajv@npm:^8.0.0, ajv@npm:^8.17.1, ajv@npm:^8.20.0, ajv@npm:^8.9.0":
   version: 8.20.0
   resolution: "ajv@npm:8.20.0"
   dependencies:
@@ -659,7 +659,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "barco-eventmaster@workspace:."
   dependencies:
-    "@companion-module/base": "npm:~1.15.0"
+    "@companion-module/base": "npm:~1.14.1"
     "@companion-module/tools": "npm:^2.9.0"
     barco-eventmaster: "npm:^9.1.0"
     eslint: "npm:^9.39.5"
@@ -819,10 +819,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"colord@npm:^2.10.0":
-  version: 2.10.0
-  resolution: "colord@npm:2.10.0"
-  checksum: 10/0983763f320b52e9026a59bd7f7633f1487130310d1f381901d14939b3a6e0aef3128c8bd8e5669ededbda0b69e6ba12c801c8905fce6de359284d1ff5d48431
+"colord@npm:^2.9.3":
+  version: 2.14.1
+  resolution: "colord@npm:2.14.1"
+  checksum: 10/344068c656c978b39432102e1277aa29aad9fd3878e356af401ae4a6f1eb37fb1775f230e9cdc17b4e04af9304b4e57b39c44bbaace6ebefd33cee13bd72cb9c
   languageName: node
   linkType: hard
 
@@ -2055,7 +2055,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"nanoid@npm:^3.3.20":
+"nanoid@npm:^3.3.11":
   version: 3.3.20
   resolution: "nanoid@npm:3.3.20"
   bin:

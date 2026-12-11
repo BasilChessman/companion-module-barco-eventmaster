@@ -21,7 +21,7 @@
 		"eventmaster"
 	],
 	"runtime": {
-		"type": "node26",
+		"type": "node22",
 		"api": "nodejs-ipc",
 		"apiVersion": "0.0.0",
 		"entrypoint": "../eventmaster.js",

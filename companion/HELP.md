@@ -17,6 +17,7 @@ The module will update presets and actions every 15 seconds by default (configur
 - **Enable Live Updates**: Enable real-time EventMaster subscriptions for instant feedback
 - **Notification Port (this machine)**: Local port for receiving EventMaster notifications (default: 3000)
 - **Notification Server Host**: IP address the EventMaster should send notifications to (auto-detected from the interface on the EventMaster's subnet if left blank; the detected address is shown below)
+- **XML control port (T-bar)**: TCP port of the frame's XML protocol, used only by the T-bar actions (default: 9876)
 
 ---
 
@@ -66,6 +67,21 @@ When **Enable Live Updates** is enabled, the module subscribes to real-time noti
 
 - **Cut Active**: Instantly switch preview to program
 - **Take/Trans Active**: Transition preview to program with fade
+- **T-bar position**: Moves the transition of every armed destination, screens and auxes alike (the same ones Take/Trans Active acts on). See **T-bar** below
+- **T-bar: reset direction**: Use after a take or cut made elsewhere while the bar was partway
+
+#### **T-bar**
+
+The JSON API has no T-bar, so these actions use the frame's XML protocol (TCP 9876, the port Event Master Toolset uses). To drive the E2 from a hardware T-bar, for example a surface whose T-bar is linked to a custom variable:
+
+1. Link the surface's T-bar (0–255) to a custom variable, for example `tbar`.
+2. Make a trigger: event **On variable change** for `tbar`, action **T-bar position** with Value `$(custom:tbar)` and ends 0 and 255.
+
+- The armed destinations are read from the frame at the start of each movement.
+- Pushing the bar all the way completes the take. The next take starts from the end where the bar now rests, so either direction works.
+- Pulling the bar back to where it started cancels the transition.
+- **Smooth** glides between the bar's positions; **Update interval** is the shortest gap between updates sent to the frame (default 15 ms).
+- Take/Trans Active and Cut Active from Companion reset the direction by themselves.
 
 #### **Cues**
 
@@ -132,12 +148,13 @@ When **Enable Live Updates** is enabled, the module subscribes to real-time noti
 
 #### **Source Backup System**
 
-- **List Source Main Backup**: Show backup configurations for inputs/backgrounds
-- **Activate Source Main Backup**: Configure up to 3 backup sources per input:
-  - Set backup sources (inputs or stills)
-  - Choose active backup state (primary, backup 1, 2, or 3)
-  - Automatic failover support
-- **Reset Source Main Backup**: Reset source backup to primary
+- **Switch Input to Backup**: Put an input on its primary or on backup 1, 2 or 3, using the backups already set on the E2.
+  The backup list isn't changed. This is the one to use for a "take the backup" button.
+- **Activate Source Main Backup**: Set up to 3 backup sources for an input (inputs or stills) **and** choose which one is on air.
+  - It replaces the input's whole backup list each time; an empty backup field clears that slot.
+  - **Backup State** picks what goes on air: "Primary" puts the main input back, "Backup 1" takes backup 1, and so on.
+- **Reset Source Main Backup**: Put an input back on its primary source.
+- If the E2 refuses one of these, the reason is logged as an error in the connection's log.
 
 #### **MVR (Multi-Viewer)**
 
@@ -168,9 +185,8 @@ When **Enable Live Updates** is enabled, the module subscribes to real-time noti
 
 #### **Backup Configuration**
 
-1. **Setup Backups**: Use "Activate Source Main Backup" to configure backup sources
-2. **Monitor Status**: Use "List Source Main Backup" to check current backup configurations
-3. **Manual Switching**: Use backup state selection to manually switch between sources
+1. **Setup Backups**: Set the backups on the E2, or with "Activate Source Main Backup"
+2. **Manual Switching**: Use "Switch Input to Backup" to take a backup, and "Reset Source Main Backup" (or Switch to "Primary") to go back
 
 #### **Source Monitoring**
 

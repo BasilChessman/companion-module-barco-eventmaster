@@ -1,5 +1,7 @@
 const EventMaster = require('barco-eventmaster')
 const NotificationListener = require('./tools/notification-listener')
+const { TbarDriver, DEFAULT_TBAR_INTERVAL_MS, DEFAULT_XML_PORT } = require('./tools/xml-tbar')
+const { EMPTY_BACKUP, buildSwitchParams } = require('./tools/source-backup')
 const os = require('os')
 const { InstanceBase, InstanceStatus, Regex, runEntrypoint } = require('@companion-module/base')
 const ping = require('ping')
@@ -50,6 +52,9 @@ class BarcoInstance extends InstanceBase {
 
 	async init(config) {
 		this.config = config
+		// T-bar over the XML protocol (the JSON API has no T-bar)
+		this.tbar = new TbarDriver((level, msg) => this.log(level, msg))
+		this.tbar.configure(this.config?.host, this.config?.xml_port)
 		this.eventmasterData = {
 			presets: { 0: { id: 0, Name: 'no presets loaded yet' } },
 			sources: { 0: { id: 0, Name: 'no sources loaded yet', SrcType: 0 } },
@@ -143,6 +148,7 @@ class BarcoInstance extends InstanceBase {
 			// best-effort
 		}
 		this.config = config
+		this.tbar?.configure(this.config?.host, this.config?.xml_port)
 		// Refresh cached notification settings from the new config.
 		this.notificationPort = this.config?.notification_port || 3000
 		this.notificationHost = this.config?.notification_host || undefined
@@ -897,6 +903,15 @@ class BarcoInstance extends InstanceBase {
 				isVisible: (config) => !!config.enable_notifications,
 			},
 			{
+				type: 'number',
+				id: 'xml_port',
+				label: 'XML control port (T-bar)',
+				width: 6,
+				default: DEFAULT_XML_PORT,
+				min: 1,
+				max: 65535,
+			},
+			{
 				type: 'dropdown',
 				id: 'auth_mode',
 				label: 'Authentication Mode',
@@ -934,6 +949,7 @@ class BarcoInstance extends InstanceBase {
 		} catch {
 			// ignore
 		}
+		this.tbar?.close()
 		delete this.eventmaster
 		this.log(`debug`, 'destroy')
 	}
@@ -990,14 +1006,25 @@ class BarcoInstance extends InstanceBase {
 	}
 
 	// Helper function to get SrcType based on InputCfgIndex
-	getSourceType = (dropdownIndex) => {
+	// The dropdowns store the EventMaster source ID; resolve by ID first, then fall back to index (as getActualSourceId does).
+	getSourceType = (selectedValue) => {
 		const sources = Object.values(this.eventmasterData.sources)
-		if (dropdownIndex >= 0 && dropdownIndex < sources.length) {
-			const selectedSource = sources[dropdownIndex]
+		const selectedSource =
+			sources.find((source) => source.id === selectedValue) ||
+			(selectedValue >= 0 && selectedValue < sources.length ? sources[selectedValue] : undefined)
+		if (selectedSource) {
 			// 0 = Input (InputCfgIndex >= 0), 1 = Still (InputCfgIndex = -1)
 			return selectedSource.InputCfgIndex !== undefined && selectedSource.InputCfgIndex >= 0 ? 0 : 1
 		}
 		return 0 // Default to Input if not found
+	}
+
+	// Callback for JSON-RPC calls that logs the frame's refusals (success != 0), which the library passes on as results.
+	rpcLogger = (method) => (err, res) => {
+		if (err) this.log('error', `EventMaster Error (${method}): ${err}`)
+		else if (res && res.success !== undefined && res.success !== 0)
+			this.log('error', `EventMaster refused ${method}: ${JSON.stringify(res.response)}`)
+		else this.log('debug', `${method} response: ${JSON.stringify(res)}`)
 	}
 
 	// Data fetchers using new API
@@ -1933,6 +1960,10 @@ class BarcoInstance extends InstanceBase {
 				id: source.id, // Use the actual EventMaster source ID directly
 			}
 		})
+		// Inputs only (backups are set on inputs/backgrounds, which share the InputCfg index)
+		const CHOICES_BACKUP_INPUTS = Object.values(this.eventmasterData.sources)
+			.filter((source) => source.InputCfgIndex !== undefined && source.InputCfgIndex >= 0)
+			.map((source) => ({ label: source.Name, id: source.id }))
 		const CHOICES_CUES = Object.values(this.eventmasterData.cues).map((cue) => ({
 			label: cue.Name,
 			id: cue.id,
@@ -2018,6 +2049,7 @@ class BarcoInstance extends InstanceBase {
 					...(this.getAuthType() === 'operator' ? { operatorId: this.getAuthValue() } : {}),
 					...(this.getAuthType() === 'super_user' ? { password: this.getAuthValue() } : {}),
 				}
+				this.tbar?.reset()
 				this.eventmaster.cut(params, (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'cut all response: ' + JSON.stringify(res))
@@ -2034,11 +2066,76 @@ class BarcoInstance extends InstanceBase {
 					...(this.getAuthType() === 'operator' ? { operatorId: this.getAuthValue() } : {}),
 					...(this.getAuthType() === 'super_user' ? { password: this.getAuthValue() } : {}),
 				}
+				this.tbar?.reset()
 				this.eventmaster.allTrans(params, (err, res) => {
 					if (err) this.log('error', 'EventMaster Error: ' + err)
 					else this.log('debug', 'trans all response: ' + JSON.stringify(res))
 				})
 			},
+		}
+
+		// T-bar position (XML protocol, TCP 9876): drives every armed destination, like Auto Trans
+		actions['tbar_position'] = {
+			name: 'T-bar position',
+			description:
+				'Moves the transition of every armed destination (the ones Take/Trans Active would take). Run it from a trigger on "On variable change" for the T-bar variable.',
+			options: [
+				{
+					type: 'textinput',
+					label: 'Value',
+					id: 'value',
+					default: '$(custom:tbar)',
+					useVariables: true,
+				},
+				{
+					type: 'number',
+					label: 'Value at one end',
+					id: 'min',
+					default: 0,
+					min: -100000,
+					max: 100000,
+				},
+				{
+					type: 'number',
+					label: 'Value at the other end',
+					id: 'max',
+					default: 255,
+					min: -100000,
+					max: 100000,
+				},
+				{
+					type: 'checkbox',
+					label: 'Smooth (glide between positions)',
+					id: 'smooth',
+					default: true,
+				},
+				{
+					type: 'number',
+					label: 'Update interval (ms)',
+					id: 'interval',
+					default: DEFAULT_TBAR_INTERVAL_MS,
+					min: 5,
+					max: 200,
+				},
+			],
+			callback: async (action, context) => {
+				const raw = await context.parseVariablesInString(String(action.options.value ?? ''))
+				this.tbar.position(
+					Number(raw),
+					Number(action.options.min),
+					Number(action.options.max),
+					Number(action.options.interval ?? DEFAULT_TBAR_INTERVAL_MS),
+					action.options.smooth !== false,
+				)
+			},
+		}
+
+		actions['tbar_reset'] = {
+			name: 'T-bar: reset direction',
+			description:
+				'Use after a take or cut made elsewhere while the bar was partway: the next movement starts from the end the bar is nearest.',
+			options: [],
+			callback: () => this.tbar.reset(),
 		}
 
 		// Play Cue ***TESTED
@@ -3322,7 +3419,7 @@ class BarcoInstance extends InstanceBase {
 				},
 				{
 					type: 'dropdown',
-					label: 'Backup State',
+					label: 'Backup State (which one to put on air)',
 					id: 'backupState',
 					choices: [
 						{ id: -1, label: 'Primary (Default)' },
@@ -3341,41 +3438,73 @@ class BarcoInstance extends InstanceBase {
 				)
 
 				const inputId = this.getActualSourceId(parseInt(action.options.inputId))
-				const backup1SourceId = this.getActualSourceId(parseInt(action.options.backup1SourceId))
-				const backup2SourceId = this.getActualSourceId(parseInt(action.options.backup2SourceId))
-				const backup3SourceId = this.getActualSourceId(parseInt(action.options.backup3SourceId))
 
-				// Auto-detect source types based on InputCfgIndex
-				const backup1SrcType = this.getSourceType(parseInt(action.options.backup1SourceId))
-				const backup2SrcType = this.getSourceType(parseInt(action.options.backup2SourceId))
-				const backup3SrcType = this.getSourceType(parseInt(action.options.backup3SourceId))
+				// An empty backup slot goes to the frame as SourceId -1; it refuses the whole call if any SourceId is null.
+				const toBackup = (value) => {
+					const selected = parseInt(value)
+					if (isNaN(selected)) return EMPTY_BACKUP
+					return { SrcType: this.getSourceType(selected), SourceId: this.getActualSourceId(selected) }
+				}
 
-				this.log(
-					'debug',
-					`Source Main Backup: Resolved IDs - inputId: ${inputId}, backup1: ${backup1SourceId} (type ${backup1SrcType}), backup2: ${backup2SourceId} (type ${backup2SrcType}), backup3: ${backup3SourceId} (type ${backup3SrcType})`,
-				)
-
+				const backupState = parseInt(action.options.backupState)
 				const params = {
 					inputId: inputId,
-					Backup1: {
-						SrcType: backup1SrcType,
-						SourceId: backup1SourceId,
-					},
-					Backup2: {
-						SrcType: backup2SrcType,
-						SourceId: backup2SourceId,
-					},
-					Backup3: {
-						SrcType: backup3SrcType,
-						SourceId: backup3SourceId,
-					},
-					BackUpState: parseInt(action.options.backupState),
+					Backup1: toBackup(action.options.backup1SourceId),
+					Backup2: toBackup(action.options.backup2SourceId),
+					Backup3: toBackup(action.options.backup3SourceId),
+					BackUpState: isNaN(backupState) ? -1 : backupState,
 				}
 				this.log('debug', 'Activating Source Main Backup with params: ' + JSON.stringify(params))
-				this.eventmaster.activateSourceMainBackup(params, (err, res) => {
-					if (err) this.log('error', 'EventMaster Error: ' + err)
-					else this.log('debug', 'activateSourceMainBackup response: ' + JSON.stringify(res))
-				})
+				this.eventmaster.activateSourceMainBackup(params, this.rpcLogger('activateSourceMainBackup'))
+			},
+		}
+
+		// Switch an input between its primary and the backups already set on the frame
+		actions['switch_source_backup'] = {
+			name: 'Switch Input to Backup',
+			description: 'Puts an input on its primary or one of the backups set on the E2. The backup list is kept as is.',
+			options: [
+				{
+					type: 'dropdown',
+					label: 'Input/Background Source',
+					id: 'inputId',
+					choices: CHOICES_BACKUP_INPUTS,
+					default: CHOICES_BACKUP_INPUTS[0]?.id,
+				},
+				{
+					type: 'dropdown',
+					label: 'Put on air',
+					id: 'backupState',
+					choices: [
+						{ id: -1, label: 'Primary' },
+						{ id: 0, label: 'Backup 1' },
+						{ id: 1, label: 'Backup 2' },
+						{ id: 2, label: 'Backup 3' },
+					],
+					default: 0,
+				},
+			],
+			callback: async (action) => {
+				const inputCfgIndex = this.getActualSourceId(parseInt(action.options.inputId))
+				const state = parseInt(action.options.backupState)
+				let listed
+				try {
+					const res = await new Promise((resolve, reject) =>
+						this.eventmaster.listSourceMainBackup(undefined, (err, result) => (err ? reject(err) : resolve(result))),
+					)
+					if (res?.success !== 0) throw new Error(JSON.stringify(res?.response))
+					listed = (res.response || []).find((entry) => entry.id === inputCfgIndex)
+				} catch (err) {
+					this.log('error', `Switch Input to Backup: couldn't read the backup list: ${err.message || err}`)
+					return
+				}
+				const { params, error } = buildSwitchParams(inputCfgIndex, listed, isNaN(state) ? -1 : state)
+				if (error) {
+					this.log('error', `Switch Input to Backup: ${error}`)
+					return
+				}
+				this.log('debug', 'Switch Input to Backup params: ' + JSON.stringify(params))
+				this.eventmaster.activateSourceMainBackup(params, this.rpcLogger('activateSourceMainBackup'))
 			},
 		}
 
@@ -3394,13 +3523,8 @@ class BarcoInstance extends InstanceBase {
 				const dropdownIndex = parseInt(action.options.sourceId)
 				const sourceId = this.getActualSourceId(dropdownIndex)
 
-				const params = {
-					id: sourceId,
-				}
-				this.eventmaster.resetSourceMainBackup(params, (err, res) => {
-					if (err) this.log('error', 'EventMaster Error: ' + err)
-					else this.log('debug', 'resetSourceMainBackup response: ' + JSON.stringify(res))
-				})
+				// The library wraps this as { id }, so pass the InputCfg index itself.
+				this.eventmaster.resetSourceMainBackup(sourceId, this.rpcLogger('resetSourceMainBackup'))
 			},
 		}
 
